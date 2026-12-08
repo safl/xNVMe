@@ -140,6 +140,21 @@ xnvme_be_upcie_ipc_client_unregister(void *vaddr);
 int
 xnvme_be_upcie_ipc_client_alignment(size_t *align);
 
+/**
+ * Unmap the BAR0 mapping of `ctrlr`, also when a removal replaced it
+ */
+void
+xnvme_be_upcie_ipc_client_bar0_unmap(struct xnvme_be_upcie_ctrlr *ctrlr);
+
+/**
+ * The RESET and REMOVED notices of the controller at the server's `index` so far; a queue made
+ * before the last of them is no longer on the controller. The reply to QPAIR_ALLOC arrives after
+ * the notices of what the server did before it, so a count read after the reply is that of the
+ * queue pair.
+ */
+uint32_t
+xnvme_be_upcie_ipc_client_lost(uint32_t index);
+
 /** Whether the server ended the connection; notices waiting on it are taken */
 int
 xnvme_be_upcie_ipc_client_server_gone(void);

@@ -347,6 +347,8 @@ xnvme_be_upcie_ctrlr_ioq(struct xnvme_be_upcie_ctrlr *ctrlr)
 		errno = -err;
 		return NULL;
 	}
+	ctrlr->sync_served = 1;
+	ctrlr->sync_lost_seen = xnvme_be_upcie_ipc_client_lost((uint32_t)ctrlr->index);
 
 	return &ctrlr->sync;
 }
@@ -428,6 +430,13 @@ xnvme_be_upcie_cplane_queue_poke_idle(struct xnvme_queue_upcie *upcie_queue)
 	struct timespec ts;
 	uint64_t now_ns;
 
+	/* A reset or a removal took the queue, so what is in flight never completes */
+	if (upcie_queue->base.outstanding &&
+	    (xnvme_be_upcie_ipc_client_lost((uint32_t)state->ctrlr->index) !=
+	     upcie_queue->lost_seen)) {
+		return cplane_client_queue_fail_inflight(upcie_queue);
+	}
+
 	if (++upcie_queue->pokes_idle < XNVME_BE_UPCIE_POKES_IDLE_MAX) {
 		return 0;
 	}
@@ -505,6 +514,15 @@ xnvme_be_upcie_cplane_queue_reap_idle(struct xnvme_queue_upcie *upcie_queue,
 	struct xnvme_be_upcie_state *state = &xnvme_be_state(upcie_queue->base.dev)->upcie_state;
 	struct timespec ts;
 	uint64_t now_ns;
+
+	/* A reset or a removal took the queue, so what is in flight never completes */
+	if (upcie_queue->base.outstanding &&
+	    (xnvme_be_upcie_ipc_client_lost((uint32_t)state->ctrlr->index) !=
+	     upcie_queue->lost_seen)) {
+		*ncompleted =
+			cplane_client_queue_fail_inflight_reap(upcie_queue, completions, max);
+		return -ENXIO;
+	}
 
 	if (++upcie_queue->pokes_idle < XNVME_BE_UPCIE_POKES_IDLE_MAX) {
 		return 0;

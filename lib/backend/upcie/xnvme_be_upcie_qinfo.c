@@ -197,7 +197,12 @@ xnvme_be_upcie_queue_init_placed(struct xnvme_queue *queue, const struct xnvme_q
 		return -ENOTSUP;
 	}
 	if (queue->base.opts & XNVME_QUEUE_EXTERNAL) {
-		return _init_external(queue, opts);
+		err = _init_external(queue, opts);
+		if (!err) {
+			upcie_queue->lost_seen =
+				xnvme_be_upcie_ipc_client_lost((uint32_t)state->ctrlr->index);
+		}
+		return err;
 	}
 	err = xnvme_be_upcie_cplane_alloc_qpair_at(state->ctrlr, &upcie_queue->qpair, depth,
 						   opts->sq, opts->cq);
@@ -205,6 +210,8 @@ xnvme_be_upcie_queue_init_placed(struct xnvme_queue *queue, const struct xnvme_q
 		XNVME_DEBUG("FAILED: creating a placed queue of %u; err(%d)", depth, err);
 		return err;
 	}
+
+	upcie_queue->lost_seen = xnvme_be_upcie_ipc_client_lost((uint32_t)state->ctrlr->index);
 
 	/* The heap's queues stay allocated, for the delete to hand back, and are never used */
 	if (opts->sq) {
