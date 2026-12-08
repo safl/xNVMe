@@ -69,6 +69,7 @@ struct ipc_qpair {
 	struct upcie_server_map *sq_held; ///< The region under a placed SQ, or NULL
 	struct upcie_server_map *cq_held; ///< The region under a placed CQ, or NULL
 	int stuck; ///< Its delete failed, so the controller may still reach its memory
+	int lost;  ///< A reset took it from the controller, which reaches none of its memory
 };
 
 /*
@@ -93,7 +94,12 @@ struct ipc_ctrlr {
 	uint32_t nqpairs;
 	uint32_t ndmabufs; ///< Dma-bufs of DMA_MAP it reaches
 	struct ipc_aer aer;
-	int gone; ///< xnvme_be_upcie_ipc_serve_ctrlr_gone() has run for it
+	struct nvme_qpair
+		*sync; ///< The serving process's own queue pair, created again on a reset
+	size_t sync_sq_offset;
+	size_t sync_cq_offset;
+	uint32_t generation; ///< The resets since the controller was added
+	int gone;            ///< xnvme_be_upcie_ipc_serve_ctrlr_gone() has run for it
 };
 
 /*
@@ -167,7 +173,9 @@ _ctrlrs_mask(void)
 	uint64_t mask = 0;
 
 	for (uint32_t i = 0; i < g_upcie_ipc_nctrlrs; ++i) {
-		mask |= g_upcie_ipc_ctrlrs[i].ctrl ? (1ULL << i) : 0;
+		const struct nvme_controller *ctrl = g_upcie_ipc_ctrlrs[i].ctrl;
+
+		mask |= (ctrl && !ctrl->removed) ? (1ULL << i) : 0;
 	}
 
 	return mask;
@@ -263,7 +271,8 @@ _dma_register(struct ipc_map *map, int fd, const struct upcie_ipc_dma_map *cmd)
 	}
 
 	for (uint32_t i = 0; i < g_upcie_ipc_nctrlrs; ++i) {
-		if ((i == first) || !g_upcie_ipc_ctrlrs[i].ctrl) {
+		if ((i == first) || !g_upcie_ipc_ctrlrs[i].ctrl ||
+		    g_upcie_ipc_ctrlrs[i].ctrl->removed) {
 			continue;
 		}
 		err = xnvme_be_upcie_cplane_serve_register_mem(
@@ -581,9 +590,9 @@ _notify_without_log(struct upcie_server *srv, struct upcie_server_conn *conn,
 	return upcie_server_notice(srv, conn, &ev.hdr.hdr, 0);
 }
 
-/* Send the event to each client attached to the controller */
+/* Send the notice `msg` to each client attached to the controller */
 static void
-_aer_notify(uint32_t dev_index, struct nvme_ipc_async_event *ev)
+_notify(uint32_t dev_index, struct upcie_ipc_hdr *msg)
 {
 	struct upcie_server *srv = &g_upcie_ipc_srv;
 	int locked;
@@ -601,13 +610,16 @@ _aer_notify(uint32_t dev_index, struct nvme_ipc_async_event *ev)
 		if ((conn->sock < 0) || conn->closing || !(conn->devs & (1ULL << dev_index))) {
 			continue;
 		}
-		if (ev->hdr.hdr.nbytes > conn->msg_nbytes_max) {
-			err = _notify_without_log(srv, conn, &ev->hdr.hdr);
+		if ((msg->nbytes > conn->msg_nbytes_max) &&
+		    (msg->nbytes >= offsetof(struct nvme_ipc_async_event, log)) &&
+		    (((const struct nvme_ipc_hdr *)msg)->op == NVME_IPC_OP_ASYNC_EVENT)) {
+			err = _notify_without_log(srv, conn, msg);
 		} else {
-			err = upcie_server_notice(srv, conn, &ev->hdr.hdr, 0);
+			err = upcie_server_notice(srv, conn, msg, 0);
 		}
 		if (err) {
-			XNVME_DEBUG("INFO: the event was not sent to client(%d); err(%d)", i, err);
+			XNVME_DEBUG("INFO: the notice was not sent to client(%d); err(%d)", i,
+				    err);
 		}
 	}
 	if (!locked) {
@@ -669,7 +681,7 @@ _aer_handle(struct ipc_ctrlr *c, uint32_t dev_index)
 	ev.hdr.hdr.nbytes = offsetof(struct nvme_ipc_async_event, log) + nbytes;
 	ev.hdr.hdr.dev_index = dev_index;
 	ev.hdr.op = NVME_IPC_OP_ASYNC_EVENT;
-	_aer_notify(dev_index, &ev);
+	_notify(dev_index, &ev.hdr.hdr);
 }
 
 /* Answer what a controller's thread finished: `ret` is the reply's nbytes, or a negative errno */
@@ -795,6 +807,32 @@ _op_qpair_create(struct ipc_cmd *cmd, struct ipc_ctrlr *c)
 }
 
 /*
+ * Give back the memory and the qid of the entry at `qid`, let go of the regions under its queues
+ * and clear it; only for queues the controller reaches no longer, as after a reset or a close
+ */
+static void
+_qpair_forget(struct ipc_ctrlr *c, uint32_t qid)
+{
+	struct ipc_qpair e;
+
+	pthread_mutex_lock(&g_upcie_ipc_lock);
+	e = c->qpairs[qid];
+	memset(&c->qpairs[qid], 0, sizeof(c->qpairs[qid]));
+	pthread_mutex_unlock(&g_upcie_ipc_lock);
+
+	pthread_mutex_lock(&g_upcie_rte.mem.lock);
+	nvme_controller_io_qpair_free(c->ctrl, &e.qp, &g_upcie_rte.mem.heap, e.sq_offset,
+				      e.cq_offset, e.prp_offset);
+	pthread_mutex_unlock(&g_upcie_rte.mem.lock);
+	if (e.sq_held) {
+		upcie_server_region_put(e.sq_held);
+	}
+	if (e.cq_held) {
+		upcie_server_region_put(e.cq_held);
+	}
+}
+
+/*
  * Delete queue pair `qid` of `conn` on the controller; callers run on the controller's thread
  *
  * @return 0, -ENOENT for a qid conn does not hold, -EIO for one whose delete failed before, or
@@ -804,7 +842,7 @@ static int
 _qpair_delete(struct ipc_ctrlr *c, struct upcie_server_conn *conn, uint32_t qid)
 {
 	struct ipc_qpair e;
-	int err;
+	int err, lost;
 
 	pthread_mutex_lock(&g_upcie_ipc_lock);
 	if (!qid || (qid >= c->nqpairs) || (c->qpairs[qid].conn != conn)) {
@@ -818,9 +856,20 @@ _qpair_delete(struct ipc_ctrlr *c, struct upcie_server_conn *conn, uint32_t qid)
 	e = c->qpairs[qid];
 	pthread_mutex_unlock(&g_upcie_ipc_lock);
 
+	/* Read again under the admin queue's lock, which a reset that loses the queues holds */
 	_aq_lock();
-	err = xnvme_be_upcie_qpair_delete(c->ctrl, &e.qp, e.sq_offset, e.cq_offset, e.prp_offset);
+	pthread_mutex_lock(&g_upcie_ipc_lock);
+	lost = c->qpairs[qid].lost;
+	pthread_mutex_unlock(&g_upcie_ipc_lock);
+	err = lost ? 0
+		   : xnvme_be_upcie_qpair_delete(c->ctrl, &e.qp, e.sq_offset, e.cq_offset,
+						 e.prp_offset);
 	_aq_unlock();
+	if (lost) {
+		/* The controller holds the queues no longer, so there is nothing to delete */
+		_qpair_forget(c, qid);
+		return 0;
+	}
 
 	if (err) {
 		_timed_out(err, (uint32_t)(c - g_upcie_ipc_ctrlrs));
@@ -855,6 +904,7 @@ _cmd_run(struct ipc_cmd *cmd)
 
 	/* Posted before the base refused what names the controller, and run after its removal */
 	if (c->ctrl->removed) {
+		nvme_server_qpair_unhold(&cmd->hold);
 		return -ENODEV;
 	}
 
@@ -1180,11 +1230,171 @@ _detach(void *XNVME_UNUSED(arg), struct upcie_server_conn *conn, uint32_t dev_in
 	return err;
 }
 
-/* HOMI cannot yet set a controller up again after a reset */
+/*
+ * Forget the entries of `c` that the controller reaches no longer, and that of clients still
+ * attached as well when `all`; returns how many
+ */
 static int
-_reset(void *XNVME_UNUSED(arg), uint32_t XNVME_UNUSED(dev_index))
+_qpairs_forget(struct ipc_ctrlr *c, int all)
 {
-	return -ENOSYS;
+	int n = 0;
+
+	for (uint32_t qid = 1; qid < c->nqpairs; ++qid) {
+		int forget;
+
+		pthread_mutex_lock(&g_upcie_ipc_lock);
+		forget = all ? (c->qpairs[qid].conn || c->qpairs[qid].stuck || c->qpairs[qid].lost)
+			     : (!c->qpairs[qid].conn && c->qpairs[qid].lost);
+		pthread_mutex_unlock(&g_upcie_ipc_lock);
+		if (forget) {
+			_qpair_forget(c, qid);
+			n += 1;
+		}
+	}
+
+	return n;
+}
+
+/*
+ * Reset the controller and set it up again, for DEVICE_RESET, which the base asks only when no
+ * other client is attached to the controller, or when the controller failed. The clients' queue
+ * pairs are lost with the reset, and each client attached is sent NVME_IPC_OP_CTRLR_RESET, to
+ * hand them back with QPAIR_FREE. On the controller's thread, or with the base's lock for the
+ * server of xnvme_be_upcie_ipc_serve_local_start().
+ */
+static int
+_reset_ctrlr(uint32_t dev_index)
+{
+	struct nvme_ipc_ctrlr_reset notice = {0};
+	struct ipc_ctrlr *c;
+	int err;
+
+	if ((dev_index >= g_upcie_ipc_nctrlrs) || !g_upcie_ipc_ctrlrs[dev_index].ctrl ||
+	    g_upcie_ipc_ctrlrs[dev_index].ctrl->removed) {
+		return -ENODEV;
+	}
+	c = &g_upcie_ipc_ctrlrs[dev_index];
+
+	_aer_run(_aer_stop, c);
+
+	_aq_lock();
+	/* The base clears Bus Master Enable for a release that failed; without it the controller
+	 * reads no command. What it may still reach is held until the reset. */
+	err = upcie_device_bus_master_set(&c->ctrl->dev, 1);
+	err = err ? err : nvme_controller_reset(c->ctrl, &g_upcie_rte.mem.heap);
+	if (!err && c->sync) {
+		nvme_qpair_rewind(c->sync);
+		err = nvme_controller_io_qpair_create_cmds(
+			c->ctrl, c->sync,
+			dmamem_heap_at_iova(&g_upcie_rte.mem.heap, c->sync_sq_offset),
+			dmamem_heap_at_iova(&g_upcie_rte.mem.heap, c->sync_cq_offset));
+	}
+	_aq_unlock();
+	if (err) {
+		XNVME_DEBUG("FAILED: resetting controller %u; err(%d)", dev_index, err);
+		upcie_server_dev_fail(&g_upcie_ipc_srv, dev_index);
+		return err;
+	}
+
+	pthread_mutex_lock(&g_upcie_ipc_lock);
+	for (uint32_t qid = 1; qid < c->nqpairs; ++qid) {
+		if (c->qpairs[qid].conn || c->qpairs[qid].stuck) {
+			c->qpairs[qid].lost = 1;
+			c->qpairs[qid].stuck = 0;
+		}
+	}
+	c->generation += 1;
+	notice.generation = c->generation;
+	pthread_mutex_unlock(&g_upcie_ipc_lock);
+
+	/* Nobody hands back the queue pairs of a client that went, whose delete failed */
+	if (_qpairs_forget(c, 0)) {
+		upcie_server_reclaim(&g_upcie_ipc_srv);
+	}
+
+	_aer_run(_aer_start, c);
+
+	notice.hdr.hdr.op = UPCIE_IPC_OP_DOMAIN;
+	notice.hdr.hdr.nbytes = sizeof(notice);
+	notice.hdr.hdr.dev_index = dev_index;
+	notice.hdr.op = NVME_IPC_OP_CTRLR_RESET;
+	_notify(dev_index, &notice.hdr.hdr);
+
+	return 0;
+}
+
+/*
+ * The connection owed the answer to a DEVICE_RESET of the controller; the base marks it owed
+ * under its lock, before it lets go of the lock it called _reset() under
+ */
+static struct upcie_server_conn *
+_reset_owed(uint32_t dev_index)
+{
+	struct upcie_server *srv = &g_upcie_ipc_srv;
+	struct upcie_server_conn *conn = NULL;
+	int locked;
+
+	locked = pthread_mutex_lock(&srv->lock);
+	if (locked && (locked != EDEADLK)) {
+		XNVME_DEBUG("FAILED: pthread_mutex_lock(); err(%d)", locked);
+		return NULL;
+	}
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		struct upcie_server_conn *cand = &srv->conns[i];
+
+		if (cand->owed && (cand->owed_cmd.op == UPCIE_IPC_OP_DEVICE_RESET) &&
+		    (cand->owed_cmd.dev_index == dev_index)) {
+			conn = cand;
+			break;
+		}
+	}
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return conn;
+}
+
+static void
+_reset_work(void *arg, struct xnvme_dev *XNVME_UNUSED(dev))
+{
+	const uint32_t dev_index = (uint32_t)(uintptr_t)arg;
+	struct upcie_server_conn *conn;
+	int err;
+
+	err = _reset_ctrlr(dev_index);
+	conn = _reset_owed(dev_index);
+	if (!conn) {
+		XNVME_DEBUG("FAILED: no connection owed the reset of controller %u", dev_index);
+		return;
+	}
+	err = upcie_server_done(&g_upcie_ipc_srv, conn, err);
+	if (err && (err != -EPIPE)) {
+		XNVME_DEBUG("FAILED: upcie_server_done(reset); err(%d)", err);
+	}
+}
+
+/*
+ * A reset waits for the controller's shutdown and ready, and for an admin command in flight, so
+ * the controller's thread runs it, as it runs admin commands, and the base waits for the answer
+ */
+static int
+_reset(void *XNVME_UNUSED(arg), uint32_t dev_index)
+{
+	if ((dev_index >= g_upcie_ipc_nctrlrs) || !g_upcie_ipc_ctrlrs[dev_index].ctrl ||
+	    g_upcie_ipc_ctrlrs[dev_index].ctrl->removed) {
+		return -ENODEV;
+	}
+	if (g_upcie_ipc_threadless) {
+		return _reset_ctrlr(dev_index);
+	}
+	if (xnvme_be_upcie_cplane_serve_post((int)dev_index, _reset_work,
+					     (void *)(uintptr_t)dev_index)) {
+		XNVME_DEBUG("FAILED: posting the reset of controller %u", dev_index);
+		return -EIO;
+	}
+
+	return -EINPROGRESS;
 }
 
 #define NVME_REG_CMBLOC 0x38
@@ -1369,6 +1579,11 @@ xnvme_be_upcie_ipc_serve_ctrlr_gone(uint32_t dev_index)
 	upcie_aspace_device_close(&g_upcie_rte.aspace, &c->ctrl->dev);
 	_aq_unlock();
 
+	/* -EBUSY: Bus Master Enable could not be cleared, so the controller may still DMA */
+	if ((err != -EBUSY) && _qpairs_forget(c, 1)) {
+		upcie_server_reclaim(&g_upcie_ipc_srv);
+	}
+
 	return 0;
 }
 
@@ -1515,7 +1730,7 @@ int
 xnvme_be_upcie_ipc_serve_ctrlr_remove(uint32_t dev_index)
 {
 	struct ipc_ctrlr *c;
-	int err;
+	int err, locked;
 
 	if (!g_upcie_ipc_alive || (dev_index >= g_upcie_ipc_nctrlrs) ||
 	    !g_upcie_ipc_ctrlrs[dev_index].ctrl) {
@@ -1525,20 +1740,31 @@ xnvme_be_upcie_ipc_serve_ctrlr_remove(uint32_t dev_index)
 
 	pthread_mutex_lock(&g_upcie_ipc_lock);
 	for (uint32_t qid = 1; qid < c->nqpairs; ++qid) {
-		if (c->qpairs[qid].conn || c->qpairs[qid].stuck) {
+		if (c->qpairs[qid].conn || c->qpairs[qid].stuck || c->qpairs[qid].lost) {
 			pthread_mutex_unlock(&g_upcie_ipc_lock);
 			return -EBUSY;
 		}
 	}
 	pthread_mutex_unlock(&g_upcie_ipc_lock);
 
-	err = upcie_server_dev_remove(&g_upcie_ipc_srv, dev_index);
-	if (err) {
-		XNVME_DEBUG("FAILED: upcie_server_dev_remove(%u); err(%d)", dev_index, err);
-		return err;
+	/* A controller removed by xnvme_be_upcie_ipc_serve_ctrlr_gone() is closed already */
+	if (!c->ctrl->removed) {
+		err = upcie_server_dev_remove(&g_upcie_ipc_srv, dev_index);
+		if (err) {
+			XNVME_DEBUG("FAILED: upcie_server_dev_remove(%u); err(%d)", dev_index,
+				    err);
+			return err;
+		}
+		_aer_run(_aer_stop, c);
 	}
-	_aer_run(_aer_stop, c);
 
+	/* Under the base's lock too, which xnvme_be_upcie_ipc_serve_poll() walks the entries
+	 * under, as the caller frees the controller next */
+	locked = pthread_mutex_lock(&g_upcie_ipc_srv.lock);
+	if (locked && (locked != EDEADLK)) {
+		XNVME_DEBUG("FAILED: pthread_mutex_lock(); err(%d)", locked);
+		return -locked;
+	}
 	pthread_mutex_lock(&g_upcie_ipc_lock);
 	free(c->qpairs);
 	memset(c, 0, sizeof(*c));
@@ -1547,6 +1773,9 @@ xnvme_be_upcie_ipc_serve_ctrlr_remove(uint32_t dev_index)
 		g_upcie_ipc_nctrlrs -= 1;
 	}
 	pthread_mutex_unlock(&g_upcie_ipc_lock);
+	if (!locked) {
+		pthread_mutex_unlock(&g_upcie_ipc_srv.lock);
+	}
 
 	return 0;
 }
@@ -1620,6 +1849,11 @@ xnvme_be_upcie_ipc_serve_start(struct xnvme_dev **devs, int ndevs, uint32_t homi
 		if (err != i) {
 			xnvme_be_upcie_ipc_serve_stop();
 			return (err < 0) ? err : -EIO;
+		}
+		if (state->ctrlr->sync.qid) {
+			g_upcie_ipc_ctrlrs[i].sync = &state->ctrlr->sync;
+			g_upcie_ipc_ctrlrs[i].sync_sq_offset = state->ctrlr->sync_offsets.sq;
+			g_upcie_ipc_ctrlrs[i].sync_cq_offset = state->ctrlr->sync_offsets.cq;
 		}
 	}
 
