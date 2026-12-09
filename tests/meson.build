@@ -186,7 +186,7 @@ foreach test_source, tests_args : tests
     link_with: xnvmelib,
     link_args: link_args_hardening,
     pie: get_option('hardening'),
-    dependencies: [thread_dep] + (test_source == 'liburing.c' ? [uring_dep] : []) + (test_source in ['dmabuf_vfio.c', 'upcie_nvme.c'] ? [upcie_dep] : []),
+    dependencies: [thread_dep] + (test_source == 'liburing.c' ? [uring_dep] : []) + (test_source == 'dmabuf_vfio.c' ? [upcie_dep] : []) + (test_source == 'upcie_nvme.c' ? [upcie_ipc_dep] : []),
     install_rpath: xnvmelib_rpath,
     install: true,
     install_dir: xnvme_libexecdir,

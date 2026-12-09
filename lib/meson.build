@@ -36,6 +36,7 @@ xnvmelib_deps = [
   cuda_dep,
   hip_dep,
   upcie_dep,
+  upcie_ipc_dep,
 ]
 
 if conf_data.get('XNVME_BE_RDMA_ENABLED')
